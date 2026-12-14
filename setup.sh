@@ -1,9 +1,29 @@
 #!/bin/sh
-# SM server maintenance #7. Includes #1-#6 and adds voice calls (coturn TURN relay). Safe to run again.
+# SM server maintenance #8. Includes #1-#7 and prints a one-line update diagnosis on the status page. Safe to run again.
 # Not self-verifying on purpose: the root updater (relay-update) downloads it together with setup.sig and runs it
 # ONLY after relay-verify checked the Ed25519 signature of the owner's admin key over "setup|<version>|<sha256>"
 # and that <version> is higher than the last applied one (no rollback). It is never executed any other way.
 set -e
+# 0) DIAGNOSIS (no secrets): why relay updates are not applied. Shown on the status page in the "onion:" line.
+(
+  set +e
+  W=$(mktemp -d /run/sm-diag.XXXXXX); . /etc/relay.env
+  B=https://raw.githubusercontent.com/DD-77B/sm-relay/main
+  curl -fsSL --proto '=https' "$B/relay.py" -o "$W/r.py"; G1=$?
+  curl -fsSL --proto '=https' "$B/relay.sig" -o "$W/r.sig"; G2=$?
+  python3 /usr/local/bin/relay-verify check "$W/r.py" "$W/r.sig" "$RELAY_ADMIN" /var/lib/relay-version relay; CHK=$?
+  timeout 60 python3 /usr/local/bin/relay-health; HL=$?
+  SHA=$(sha256sum "$W/r.py" | cut -c1-8)
+  RV=$(cat /var/lib/relay-version 2>/dev/null || echo none); SV=$(cat /var/lib/relay-setup-version 2>/dev/null || echo none)
+  PD=$(cut -c1-12 /var/lib/relay-version.pending 2>/dev/null || echo none)
+  UPD=$(ls -l /usr/local/bin/relay-health >/dev/null 2>&1 && echo health-installed || echo NO-health)
+  LOG=$(journalctl -t relay-update --no-pager -n 4 -o cat 2>/dev/null | tr '\n' ';' | cut -c1-300)
+  ON=$(head -1 /etc/relay-onion 2>/dev/null | awk '{print $1}')
+  printf '%s  diag8: get=%s/%s sha=%s check=%s health=%s ver=%s setupver=%s pending=%s %s log=[%s]\n' \
+    "$ON" "$G1" "$G2" "$SHA" "$CHK" "$HL" "$RV" "$SV" "$PD" "$UPD" "$LOG" > /etc/relay-onion.new && mv -f /etc/relay-onion.new /etc/relay-onion
+  chmod 644 /etc/relay-onion
+  rm -rf "$W"
+) || true
 mkdir -p /etc/systemd/system/relay.service.d
 # 1) no core dumps, no swap: messages live only in RAM
 printf '[Service]\nLimitCORE=0\n' > /etc/systemd/system/relay.service.d/nocore.conf
