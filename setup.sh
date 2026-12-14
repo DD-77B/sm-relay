@@ -1,5 +1,5 @@
 #!/bin/sh
-# SM server maintenance #6. Includes #1-#5; installs the updater with a transaction journal and the functional self-test. Safe to run again.
+# SM server maintenance #7. Includes #1-#6 and adds voice calls (coturn TURN relay). Safe to run again.
 # Not self-verifying on purpose: the root updater (relay-update) downloads it together with setup.sig and runs it
 # ONLY after relay-verify checked the Ed25519 signature of the owner's admin key over "setup|<version>|<sha256>"
 # and that <version> is higher than the last applied one (no rollback). It is never executed any other way.
@@ -322,4 +322,58 @@ chmod 755 /usr/local/bin/relay-update.new /usr/local/bin/relay-verify.new /usr/l
 mv -f /usr/local/bin/relay-health.new /usr/local/bin/relay-health
 mv -f /usr/local/bin/relay-verify.new /usr/local/bin/relay-verify
 mv -f /usr/local/bin/relay-update.new /usr/local/bin/relay-update
-echo "maintenance 6 done"
+# 5) voice calls: TURN relay (coturn) + short-lived credentials from the relay
+cat > /usr/local/bin/relay-calls-setup << 'SMCALLS'
+#!/bin/sh
+# Voice calls for SM: coturn as a TURN relay. Clients get 1-hour credentials from the relay (shared secret, TURN
+# REST API scheme); audio is end-to-end encrypted in the app, coturn only forwards opaque packets.
+# Phones never talk to each other directly (relay-only ICE), so neither side learns the other's IP address.
+set -e
+command -v turnserver >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y coturn
+F=/etc/relay-turn.secret
+if [ ! -s "$F" ]; then (umask 077; head -c 32 /dev/urandom | base64 | tr -d '/+=\n' > "$F"); fi
+SEC=$(cat "$F")
+IP=$(curl -s --max-time 5 http://169.254.169.254/hetzner/v1/metadata/public-ipv4 || true)
+umask 077
+cat > /etc/turnserver.conf << CONF
+listening-port=3478
+${IP:+external-ip=$IP}
+min-port=49160
+max-port=49260
+use-auth-secret
+static-auth-secret=$SEC
+realm=sm
+fingerprint
+no-cli
+no-tls
+no-dtls
+no-multicast-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+user-quota=4
+total-quota=200
+max-bps=256000
+stale-nonce=600
+no-stdout-log
+log-file=/dev/null
+CONF
+chown turnserver:turnserver /etc/turnserver.conf 2>/dev/null || chmod 644 /etc/turnserver.conf
+[ -f /etc/default/coturn ] && sed -i 's/^#\?TURNSERVER_ENABLED=.*/TURNSERVER_ENABLED=1/' /etc/default/coturn
+systemctl enable coturn
+systemctl restart coturn
+ufw allow 3478/udp
+ufw allow 3478/tcp
+ufw allow 49160:49260/udp
+grep -q '^RELAY_TURN_SECRET=' /etc/relay.self || printf 'RELAY_TURN_SECRET=%s\nRELAY_TURN_PORT=3478\n' "$SEC" >> /etc/relay.self
+chmod 600 /etc/relay.self
+systemctl restart relay
+echo "calls ready"
+SMCALLS
+chmod 755 /usr/local/bin/relay-calls-setup
+/usr/local/bin/relay-calls-setup
+echo "maintenance 7 done"
